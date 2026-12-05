@@ -43,6 +43,7 @@ from cron.jobs import (
     trigger_job,
     update_job)
 from cron.constants import NOT_RUNNABLE_ERROR
+from cron.scheduler_provider import profile_delivery_adapters
 from cron.prompt_scan import _scan_cron_prompt
 from cron.job_args import (
     _apply_continuity,
@@ -374,12 +375,14 @@ def _run_claimed_job(job: dict[str, Any], extra_prompt: Optional[str] = None) ->
 
             profile = profile_name_for_home(get_hermes_home())
             adapters = runner._adapters_for_profile(profile)
-            # A credentialless shared-bot satellite borrows the primary's bot for ROUTED targets
-            # only — the same grant the ticker's ``tick_adapters_for`` makes, never the full map.
+            own = adapters
             if getattr(runner, "_is_shared_bot_satellite", lambda _p: False)(profile):
-                from cron.scheduler_preflight import shared_route_adapters_for_current_home
-
-                adapters = shared_route_adapters_for_current_home(adapters)
+                own = (getattr(runner, "_profile_adapters", None) or {}).get(profile, {})
+            adapters = profile_delivery_adapters(
+                profile, adapters=runner.adapters,
+                default_profile=getattr(runner, "_primary_profile_name", None) or "default",
+                profile_adapters={profile: own},
+                profile_bot_platforms=getattr(runner, "_profile_bot_platforms", {}))
         gateway_loop = getattr(runner, "_gateway_loop", None) if runner is not None else None
         try:
             # run_one_job records last_run_at/last_status via mark_job_run; `job` is the

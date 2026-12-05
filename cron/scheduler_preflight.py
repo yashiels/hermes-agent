@@ -324,17 +324,26 @@ class SharedRouteAdapters:
     See #101113.
     """
 
-    def __init__(self, primary_adapters, routes, dispatch_routes=_READ_DISPATCH_ROUTES) -> None:
+    def __init__(self, primary_adapters, routes, dispatch_routes=_READ_DISPATCH_ROUTES, *, own_adapters=None, owned_platforms=None) -> None:
         self._primary = dict(primary_adapters or {})
         self._routes = list(routes or [])
+        self._own = dict(own_adapters or {})
+        self._owned = {str(getattr(key, "value", key)).lower() for key in (owned_platforms or ())} | {
+            str(getattr(key, "value", key)).lower() for key in self._own}
         if dispatch_routes is _READ_DISPATCH_ROUTES:
             dispatch_routes = _primary_route_tables_for_current_home()[1]
         self._dispatch_routes = None if dispatch_routes is None else list(dispatch_routes)
 
     def __bool__(self) -> bool:
-        return bool(self._primary) and bool(self._routes)
+        return bool(self._own) or (bool(self._primary) and bool(self._routes))
+
+    def owns(self, platform) -> bool:
+        return str(getattr(platform, "value", platform)).lower() in self._owned
 
     def get(self, platform, target=None, default=None):
+        if self.owns(platform):
+            return next((adapter for key, adapter in self._own.items()
+                         if str(getattr(key, "value", key)).lower() == str(getattr(platform, "value", platform)).lower()), default)
         adapter = self._primary.get(platform)
         return adapter if adapter is not None and self.serves(platform, target) else default
 
@@ -390,11 +399,12 @@ class SharedRouteAdapters:
                      if r.matches(str(route.platform), **{**matched, "guild_id": r.guild_id})), route)
 
 
-def shared_route_adapters_for_current_home(primary_adapters) -> SharedRouteAdapters:
+def shared_route_adapters_for_current_home(primary_adapters, *, own_adapters=None, owned_platforms=None) -> SharedRouteAdapters:
     """Cron's view of the primary's bots for the profile being served, with its own routes and the
     dispatch routes taken from one read; falsy when no route maps here (or the read failed)."""
     routes, dispatch_routes = _primary_route_tables_for_current_home()
-    return SharedRouteAdapters(primary_adapters, routes, dispatch_routes=dispatch_routes)
+    return SharedRouteAdapters(primary_adapters, routes, dispatch_routes=dispatch_routes,
+                               own_adapters=own_adapters, owned_platforms=owned_platforms)
 
 
 def has_credential_platform(adapters, owned=None) -> bool:
@@ -420,7 +430,8 @@ def shared_route_serves(target: dict) -> bool:
     except Exception:
         logger.debug("shared-route check: gateway config unavailable", exc_info=True)
         return True  # the route decides, as when nothing reads this profile's bots
-    return not has_credential_platform(connected)
+    return not any(str(getattr(platform, "value", platform)).lower() == str(target["platform"]).lower()
+                   for platform in connected)
 
 
 def _preflight_check_delivery(job: dict) -> Optional[str]:

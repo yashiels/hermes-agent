@@ -317,14 +317,18 @@ def profile_delivery_adapters(
     the launch profile's (``None`` or *default_profile*) are *adapters*; any other profile uses its
     OWN, never the launch profile's (wrong bot). A credentialless satellite may ride the launch
     adapters only for targets an exact enabled route maps to it; else delivery fails closed."""
-    from cron.scheduler_preflight import has_credential_platform, shared_route_adapters_for_current_home
+    from cron.scheduler_preflight import shared_route_adapters_for_current_home
 
     if profile_name is None or profile_name == default_profile:
         return adapters
     own = (profile_adapters or {}).get(profile_name) or {}
-    if not has_credential_platform(own, (profile_bot_platforms or {}).get(profile_name)) and adapters:
-        return shared_route_adapters_for_current_home(adapters)
-    return own
+    if not adapters:
+        return own
+    shared = shared_route_adapters_for_current_home(
+        adapters, own_adapters=own, owned_platforms=(profile_bot_platforms or {}).get(profile_name))
+    if own and all(shared.owns(route.platform) for route in shared._routes):
+        return own
+    return shared
 
 
 def _misfire_grace_minutes() -> float:

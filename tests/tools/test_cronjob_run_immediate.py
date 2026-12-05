@@ -17,6 +17,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from tools.cronjob_tools import cronjob, _execute_job_now
 from terminal_backends.environment import set_activity_callback
 
@@ -133,7 +135,8 @@ class TestCronjobRunExecutesImmediately:
             extra_prompt=None,
         )
 
-    def test_execute_job_now_delivers_through_owner_profile_adapters(self):
+    @pytest.mark.parametrize("profile", ["work", "default"])
+    def test_execute_job_now_delivers_through_owner_profile_adapters(self, profile):
         """Under multiplex a manual run fired from a secondary profile must deliver through THAT
         profile's adapters, not the default profile's ``runner.adapters`` (wrong Telegram bot)."""
         from pathlib import Path
@@ -150,13 +153,16 @@ class TestCronjobRunExecutesImmediately:
 
         with patch("tools.cronjob_tools.claim_job_for_fire", return_value={**_JOB, "fire_claim": {"by": "manual-owner"}}), \
              patch("gateway.run._gateway_runner_ref", return_value=runner), \
-             patch("hermes_constants.get_hermes_home", return_value=Path("/srv/hermes/profiles/work")), \
+             patch("hermes_constants.get_hermes_home", return_value=Path("/srv/hermes/profiles") / profile), \
              patch("cron.scheduler.run_one_job", return_value=True) as m_run, \
              patch("tools.cronjob_tools.get_job", return_value=completed):
             res = _execute_job_now(dict(_JOB))
 
         assert res["success"] is True
-        assert m_run.call_args.kwargs["adapters"] is work_adapters
+        if profile == "default":
+            assert m_run.call_args.kwargs["adapters"] is runner.adapters
+        else:
+            assert m_run.call_args.kwargs["adapters"] is work_adapters
 
     def test_execute_job_now_grants_a_shared_bot_satellite_only_its_routed_targets(self):
         """A credentialless satellite that posts through the primary's bot gets the ticker's
