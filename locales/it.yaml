@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ Digita la tua risposta:"
     approved: "✅ Approvato."
     denied: "❌ Negato."
+    approval_poll_question: "Consentire questo comando?"
     approval_expired: "⌛ Approvazione scaduta — il comando non è stato eseguito (timeout già scattato o risolto altrove)."
   shared:
     vault_code:

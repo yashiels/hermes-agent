@@ -1048,9 +1048,12 @@ platform:
     slash_confirm_once: "✅ Approve Once"
     slash_confirm_always: "🔒 Always"
     slash_confirm_cancel: "❌ Cancel"
+    clarify_done: "✅ Done"
+    clarify_other: "✏️ Other"
     clarify_type_answer: "✏️ Type your answer:"
     approved: "✅ Approved."
     denied: "❌ Denied."
+    approval_poll_question: "Allow this command?"
     approval_expired: "⌛ Approval expired — command was not run (already timed out or resolved elsewhere)."
   shared:
     # browser_vault one-time-code card (Discord, Slack): modal title / input label ≤ 45 chars (Slack modal title ≤ 24), button ≤ 75.

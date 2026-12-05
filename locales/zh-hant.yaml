@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ 請輸入你的答案："
     approved: "✅ 已批准。"
     denied: "❌ 已拒絕。"
+    approval_poll_question: "允許執行此指令？"
     approval_expired: "⌛ 批准已逾期 — 指令未執行（已逾時或已在其他地方處理）。"
   shared:
     vault_code:

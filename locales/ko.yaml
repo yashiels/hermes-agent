@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ 답변을 입력해 주세요:"
     approved: "✅ 승인됨."
     denied: "❌ 거부됨."
+    approval_poll_question: "이 명령을 허용할까요?"
     approval_expired: "⌛ 승인이 만료되어 명령이 실행되지 않았어요 (이미 시간 초과되었거나 다른 곳에서 처리됨)."
   shared:
     vault_code:

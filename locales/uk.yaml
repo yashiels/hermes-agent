@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ Введіть свою відповідь:"
     approved: "✅ Схвалено."
     denied: "❌ Відхилено."
+    approval_poll_question: "Дозволити цю команду?"
     approval_expired: "⌛ Час схвалення минув — команду не виконано (час уже вичерпано або її вирішено в іншому місці)."
   shared:
     vault_code:

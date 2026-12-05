@@ -447,3 +447,27 @@ class TestNativeRejectClassification:
         )
         assert value is None
         assert reason == "prose"
+
+
+def test_mark_awaiting_text_if_pending():
+    from approval import clarify_gateway as cm
+    entry = cm.register('pending', 'session', 'Choose?', ['A', 'B'])
+    assert cm.mark_awaiting_text_if_pending('pending') is True
+    assert entry.awaiting_text
+    assert not entry.event.is_set()
+
+
+def test_mark_awaiting_text_if_pending_rejects_resolved():
+    from approval import clarify_gateway as cm
+    entry = cm.register('resolved', 'session', 'Choose?', ['A', 'B'])
+    assert cm.resolve_gateway_clarify('resolved', 'A') is True
+    assert cm.mark_awaiting_text_if_pending('resolved') is False
+    assert not entry.awaiting_text
+    assert entry.response == 'A'
+    assert cm.mark_awaiting_text('resolved') is True
+    assert entry.awaiting_text
+
+
+def test_mark_awaiting_text_if_pending_rejects_unknown():
+    from approval import clarify_gateway as cm
+    assert cm.mark_awaiting_text_if_pending('unknown') is False

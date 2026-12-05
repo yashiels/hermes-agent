@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ Geben Sie Ihre Antwort ein:"
     approved: "✅ Genehmigt."
     denied: "❌ Abgelehnt."
+    approval_poll_question: "Diesen Befehl zulassen?"
     approval_expired: "⌛ Genehmigung abgelaufen — Befehl wurde nicht ausgeführt (Zeitüberschreitung oder bereits anderswo entschieden)."
   shared:
     vault_code:

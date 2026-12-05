@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ Введите свой ответ:"
     approved: "✅ Одобрено."
     denied: "❌ Отклонено."
+    approval_poll_question: "Разрешить эту команду?"
     approval_expired: "⌛ Срок одобрения истёк — команда не выполнена (уже сработал тайм-аут или решение принято в другом месте)."
   shared:
     vault_code:

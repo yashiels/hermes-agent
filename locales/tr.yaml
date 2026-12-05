@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ Yanıtınızı yazın:"
     approved: "✅ Onaylandı."
     denied: "❌ Reddedildi."
+    approval_poll_question: "Bu komuta izin verilsin mi?"
     approval_expired: "⌛ Onay süresi doldu — komut çalıştırılmadı (zaten zaman aşımına uğradı veya başka bir yerde sonuçlandı)."
   shared:
     vault_code:

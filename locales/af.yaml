@@ -1008,6 +1008,7 @@ platform:
     clarify_type_answer: "✏️ Tik jou antwoord:"
     approved: "✅ Goedgekeur."
     denied: "❌ Geweier."
+    approval_poll_question: "Hierdie opdrag toelaat?"
     approval_expired: "⌛ Goedkeuring het verval — die opdrag is nie uitgevoer nie (reeds uitgetel of elders afgehandel)."
   shared:
     vault_code:
