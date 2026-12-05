@@ -15,7 +15,10 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, Optional, cast
+
+if TYPE_CHECKING:
+    from gateway.run import GatewayRunner
 
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
@@ -642,7 +645,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 self.session_store._ensure_loaded()
                 entry = self.session_store._entries.get(session_key)
                 if entry and getattr(entry, "origin", None):
-                    return self._restored_source(entry)
+                    return cast("GatewayRunner", self)._process_notice_source(entry)
             except Exception as exc:
                 logger.debug("Synthetic process-event session-store lookup failed for %s: %s", session_key, exc)
             from gateway.session_detached import detached_live_source

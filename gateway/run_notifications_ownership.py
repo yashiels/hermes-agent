@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
+
+if TYPE_CHECKING:
+    from gateway.run import GatewayRunner
 
 from gateway.session import SessionEntry
 from gateway.session_lifecycle import chat_owned, is_delegate_child_row
@@ -65,6 +68,23 @@ def _local_completion_card(evt: dict) -> dict[str, str]:
 
 class GatewayNotificationOwnershipMixin:
     """Ownership proof and route resolution for pinned async and process completions."""
+
+    def _process_notice_source(self: GatewayRunner, entry):
+        from gateway.config import Platform
+        from gateway.session_authorities import authority_for_home
+        from gateway.session_automation import committed_route_envelope
+        from gateway.session_envelope import restore_native_source
+
+        source = self._restored_source(entry)
+        if source is None or source.platform in (Platform.LOCAL, Platform.API_SERVER):
+            return source
+        authority = authority_for_home(self, self._resolve_profile_home_for_source(source))
+        if authority is None:
+            return source
+        envelope = committed_route_envelope(authority, entry)
+        if envelope is None:
+            return source
+        return restore_native_source({'native_text_v1': envelope}, self)
 
     async def _resolve_compression_lineage_target(
         self, store_aio: Any, session_entry: Optional[SessionEntry], pinned_session_id: str,
