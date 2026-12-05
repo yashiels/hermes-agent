@@ -39,18 +39,14 @@ def _discord_adapter():
 
 
 @pytest.mark.asyncio
-async def test_discord_command_past_the_chunk_cap_gets_a_deny_only_card(pending, monkeypatch):
+async def test_discord_command_past_the_chunk_cap_gets_a_deny_only_card(pending):
     """Discord's send() caps a split message at MAX_SPLIT_MESSAGES and still reports success, so the full
     command it would post is clipped: the card must not keep Allow Once."""
-    from plugins.platforms.discord.adapter import ExecApprovalView
-
-    removed = []  # the test double for discord.ui.View has no remove_item; record what the view drops
-    monkeypatch.setattr(ExecApprovalView, "remove_item", lambda self, item: removed.append(item.__name__),
-                        raising=False)
     adapter, sent = _discord_adapter()
     command = "echo " + "A" * 20000 + " && rm -rf /tmp/example"
     await adapter.send_exec_approval(chat_id="555", command=command, session_key="sk", request_id="r1")
-    assert sorted(removed) == ["allow_always", "allow_once", "allow_session"]
+    view = next(message["view"] for message in sent if message.get("view"))
+    assert view.children == [view.deny]
     assert "rm -rf /tmp/example" not in "".join(s.get("content", "") for s in sent)
 
 
