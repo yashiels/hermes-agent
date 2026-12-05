@@ -8,6 +8,8 @@ a patch on ``hermes_cli.plugins.<name>`` reaches ctx methods as it did when the 
 
 from __future__ import annotations
 
+from hermes_cli.plugins_hook_provenance import bind_plugin_hook
+
 import asyncio
 from functools import cached_property
 from pathlib import Path
@@ -807,6 +809,8 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
 
     def register_hook(self, hook_name: str, callback: Callable, *, hold_stream: bool = False) -> PluginRegistration:
         """Register a lifecycle hook callback (``PluginDispatchMixin.track_hook``)."""
+        if hook_name == "pre_tool_call":
+            callback = bind_plugin_hook(callback, self.manifest.name)
         return self._manager.track_hook(self, hook_name, callback, hold_stream=hold_stream)
 
     def register_middleware(self, kind: str, callback: Callable) -> PluginRegistration:

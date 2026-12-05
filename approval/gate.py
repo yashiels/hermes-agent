@@ -42,6 +42,7 @@ from approval.gateway_wait import _await_gateway_decision
 from approval.provenance import allowlisted_result, preapproved_result
 from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
 from approval.smart import _smart_verdict
+from approval.plugin_rules import allows_permanent_approval, permanent_approval_keys, format_tool_approval_target, plugin_rule_exemption
 
 logger = logging.getLogger(__name__)
 
@@ -465,7 +466,7 @@ def _approval_scope(session_key: str, pattern_key: str) -> str | None:
         return None
     aliases = _approval_key_aliases(pattern_key)
     with _lock:
-        permanent = _permanent_set()
+        permanent = _permanent_set() if allows_permanent_approval(pattern_key) else set()
         session = _session_approved.get(_session_grant_key(session_key), set())
         if any(alias in permanent for alias in aliases):
             return "permanent"
@@ -482,7 +483,7 @@ def is_approved(session_key: str, pattern_key: str) -> bool:
 def _is_permanently_approved(pattern_key: str) -> bool:
     """Permanent approval only, with compatibility for migrated pattern keys (never the
     scan-incomplete key, see :func:`_approval_scope`)."""
-    if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION:
+    if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION or not allows_permanent_approval(pattern_key):
         return False
     aliases = _approval_key_aliases(pattern_key)
     with _lock:
@@ -492,7 +493,7 @@ def _is_permanently_approved(pattern_key: str) -> bool:
 def approve_permanent(pattern_key: str):
     """Add a pattern to the permanent allowlist."""
     with _lock:
-        _permanent_set().add(pattern_key)
+        _permanent_set().update(permanent_approval_keys({pattern_key}))
 
 
 def load_permanent(patterns: set):
@@ -500,13 +501,15 @@ def load_permanent(patterns: set):
     with _lock:
         governing = _permanent_set()
         governing.clear()
-        governing.update(patterns)
+        governing.update(permanent_approval_keys(patterns))
 
 
 def _persist_choice(session_key: str, choice: str, keys: list[str]) -> None:
     """Persist a human ``session``/``always`` choice for each pattern key. ``once`` persists nothing."""
     for key in keys:
         if choice not in ("session", "always"):
+            continue
+        if choice == "always" and not allows_permanent_approval(key):
             continue
         approve_session(session_key, key)
         if choice == "always":
@@ -541,7 +544,7 @@ def _read_permanent_allowlist() -> set:
         return set()
     if legacy:
         logger.warning("Recovered legacy string command_allowlist; re-save it as a list of strings.")
-    return set(raw)
+    return permanent_approval_keys(raw)
 
 
 # What ``command_allowlist`` held the last time this process synchronised with the
@@ -595,7 +598,7 @@ def save_permanent_allowlist(patterns: set):
         with _lock:
             key = _baseline_key()
             baseline = _permanent_baseline_by_home.get(key, set())
-            merged = on_disk | (set(patterns) - baseline)
+            merged = permanent_approval_keys(on_disk | (set(patterns) - baseline))
             config["command_allowlist"] = sorted(merged)
             save_config(config)
             _permanent_baseline_by_home[key] = set(merged)
@@ -714,6 +717,7 @@ def _pending_result(spec, session_key: str, *, command: str, description: str,
         return {
             "approved": False, "pattern_key": pattern_key, "status": "approval_required",
             "command": command, "description": description,
+            **({"allow_permanent": False, "allow_session": True} if not allows_permanent_approval(pattern_key) else {}),
             "message": (f"⚠️ This action is potentially dangerous ({description}). "
                         f"Asking the user for approval.\n\n**Target:**\n```\n{command}\n```"),
         }
@@ -728,6 +732,8 @@ def _pending_result(spec, session_key: str, *, command: str, description: str,
             "user's decision; if this turn must end, report that approval is pending."
         ),
     }
+    if not allows_permanent_approval(pattern_key):
+        result.update(allow_permanent=False, allow_session=True)
     if smart_denied:
         result.update(smart_denied=True, allow_permanent=False)
     if one_shot:
@@ -1089,7 +1095,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     # always grant on its key would wave through every later command that trips the scan budget.
     # A manual-only class (an osascript program that can discard unsaved work) is one run too.
     one_shot = smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys
-    allow_permanent = not one_shot
+    allow_permanent = not one_shot and all(allows_permanent_approval(key) for key in pattern_keys)
 
     def deny(template: str, outcome: str, **fmt) -> dict:
         breaker = ""
@@ -1114,6 +1120,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                            description=description, outcome="unrecognized_answer", noun=spec.noun)
         # A smart-DENY owner override or a manual-only class is always one operation, even if an older
         # client returns "session" or "always".
+        if choice == "always" and not allow_permanent and not one_shot:
+            choice = "session"
         if not one_shot:
             _persist_choice(session_key, choice, pattern_keys)
         if spec.user_approved:
@@ -1149,7 +1157,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             data = {
                 "command": display_command, "pattern_key": pattern_key,
                 "pattern_keys": pattern_keys, "description": display_description,
-                "allow_permanent": not one_shot,
+                "allow_permanent": allow_permanent,
                 "allow_session": not one_shot,
             }
             if smart_denied:
@@ -1420,20 +1428,13 @@ def check_dangerous_command(command: str, env_type: str,
     )
 
 
-def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None) -> dict:
-    """Escalate an arbitrary tool call to the human-approval gate.
-
-    Entry point for a plugin ``pre_tool_call`` hook returning ``{"action": "approve", ...}``:
-    it asks the SAME human gate as Tier-2 dangerous shell patterns (session/permanent
-    allowlist, CLI prompt, gateway pending, once/session/always/deny, timeout fail-closed), so
-    the LLM cannot skip it. Cron honors ``approvals.cron_mode``; any OTHER non-interactive
-    context without an approval bridge fails CLOSED. ``rule_key`` controls the ``[a]lways``
-    allowlist grain; when empty it is ``tool_name`` + a hash of ``reason`` so DISTINCT reasons
-    on the same tool persist independently. Returns the ``check_dangerous_command`` result shape.
-    """
+def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", tool_args: dict | None = None, plugin_name: str = "", approval_callback=None) -> dict:
     description = reason or f"Plugin requires approval for {tool_name}"
     if not rule_key:
         rule_key = f"{tool_name}:{hashlib.sha256(description.encode('utf-8')).hexdigest()[:12]}"
+    exemption = plugin_rule_exemption(tool_name, tool_args, rule_key, plugin_name)
+    if exemption is not None:
+        return exemption
     subject = f"Tool '{tool_name}' requires approval ({description})"
     # A plugin escalates when a person has to decide, so the unattended block offers neither another
     # route nor the approvals.<ctx>_mode: approve switch the agent could flip itself; it points at the
@@ -1447,7 +1448,7 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
         # Namespaced so plugin-rule approvals share the allowlist machinery without ever colliding with a real
         # command pattern key; the display target is a synthetic label for the display/allowlist layer.
         pattern_key=f"plugin_rule:{rule_key}", description=description,
-        display_target=f"<{tool_name}> (plugin approval rule)", approval_callback=approval_callback,
+        display_target=format_tool_approval_target(tool_name, tool_args), approval_callback=approval_callback,
         subject=subject,
         single_query_deny_message=plugin_deny(_SINGLE_QUERY_CTX.clause),
         cron_deny_message=plugin_deny(_CRON_CTX.clause),
