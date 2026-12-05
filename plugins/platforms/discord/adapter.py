@@ -302,7 +302,7 @@ from gateway.config import Platform, PlatformConfig, discord_channel_id_from_lin
 from gateway.approval_actor import clarify_refusal, refusal_text, slash_confirm_refusal
 
 from gateway.platforms.helpers import (
-    MessageDeduplicator, ThreadParticipationTracker, convert_table_to_bullets, is_discord_channel_obfuscated,
+    MessageDeduplicator, ThreadParticipationTracker, is_discord_channel_obfuscated,
     numbered_clarify_choices, tag_safe_display_name,
 )
 from gateway.platforms.helpers import cancel_task, inline_document_text
@@ -1169,6 +1169,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in {"true", "1", "yes", "on"}
 
 
+from plugins.platforms.discord.render import format_discord_message
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin
 from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,
@@ -4244,10 +4245,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             print(f"[{self.name}] Updated DISCORD_ALLOWED_USERS with {len(self._username_resolved_ids)} resolved ID(s)")
 
     def format_message(self, content: str) -> str:
-        """Format for Discord: GFM tables become bullet lists (Discord doesn't render pipe tables)."""
-        if not content:
-            return content
-        return convert_table_to_bullets(content)
+        return format_discord_message(content)
 
     async def _defer_unless_expired(self, interaction: discord.Interaction, warn_fmt: str, *warn_args) -> bool:
         """Ephemeral defer(); False (after a warning) when the interaction token already expired
@@ -6785,6 +6783,8 @@ async def _standalone_send(
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
         auth_headers = {"Authorization": f"Bot {token}"}
         json_headers = {**auth_headers, "Content-Type": "application/json"}
+        allowed = _build_allowed_mentions(getattr(pconfig, "extra", None))
+        mentions = allowed.to_dict() if allowed is not None else {"parse": ["users"], "replied_user": True}
         media_files = media_files or []
         warnings = []
         if thread_id:
@@ -6808,7 +6808,7 @@ async def _standalone_send(
                             {"id": str(idx), "filename": os.path.basename(path)}
                             for idx, path in enumerate(valid_media)
                         ]
-                        starter_message = {"content": (caption or message), "attachments": attachments_meta}
+                        starter_message = {"content": (caption or message), "attachments": attachments_meta, "allowed_mentions": mentions}
                         try:
                             files = [(f"files[{idx}]", path, os.path.basename(path))
                                      for idx, path in enumerate(valid_media)]
@@ -6822,7 +6822,7 @@ async def _standalone_send(
                         # No media: JSON POST creates the thread with the text starter.
                         data, err = await _post_paced(
                             session, thread_url, _standalone_response_json_or_error, "Discord forum thread creation error",
-                            headers=json_headers, json={"name": thread_name, "message": {"content": message}}, **_req_kw)
+                            headers=json_headers, json={"name": thread_name, "message": {"content": message, "allowed_mentions": mentions}}, **_req_kw)
                     if err:  # paced: a 429 waits retry_after and retries instead of dropping the post
                         return err
                 thread_id_created = data.get("id")
@@ -6838,7 +6838,7 @@ async def _standalone_send(
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
             if message.strip() or not media_files:
                 last_data, err = await _post_paced(session, url, _standalone_response_json_or_error, "Discord API error",
-                                                   headers=json_headers, json={"content": message}, **_req_kw)
+                                                   headers=json_headers, json={"content": message, "allowed_mentions": mentions}, **_req_kw)
                 if err:  # paced: a 429 waits retry_after and retries, so a long split never floods (#152012)
                     return err
             # One multipart upload per file; a MEDIA:<path> caption rides as the attachment message's
@@ -6851,14 +6851,14 @@ async def _standalone_send(
                         try:
                             data, err = await _post_paced(session, url, _standalone_response_json_or_error,
                                                           "Discord API error", headers=json_headers,
-                                                          json={"content": caption}, **_req_kw)
+                                                          json={"content": caption, "allowed_mentions": mentions}, **_req_kw)
                             if not err:
                                 last_data, caption_pending = data, False
                         except Exception:
                             logger.warning("Discord caption-fallback send failed for missing media")
                     continue
                 try:
-                    payload = {"content": caption} if caption_pending else None
+                    payload = {"content": caption, "allowed_mentions": mentions} if caption_pending else {"allowed_mentions": mentions}
                     caption_pending = False
                     files = [("files[0]", media_path, os.path.basename(media_path))]
                     data, err = await _post_paced(session, url, _standalone_response_json_or_error, "Discord API error",

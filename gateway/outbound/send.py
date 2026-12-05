@@ -686,9 +686,11 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
         return err or await sender(pconfig, chat_id, message, thread_id=thread_id, media_files=media_files,
                                    force_document=force_document, **_optional_sender_kwargs(sender, notify=notify))
     from gateway.platforms.base import BasePlatformAdapter
+    policy = _standalone_send_policy(platform_name)
+    if policy is not None and policy.formatter is not None:
+        message = policy.formatter(message)
     max_len = _platform_max_length(platform)
     chunks = BasePlatformAdapter.truncate_message(message, max_len) if max_len else [message]
-    policy = _standalone_send_policy(platform_name)
     if policy is not None and (policy.all_sends or (policy.mentions and mentions) or (media_files and policy.media)):
         return await _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files,
                                              thread_id=thread_id, max_len=max_len, force_document=force_document,

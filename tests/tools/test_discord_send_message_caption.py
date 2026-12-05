@@ -13,7 +13,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from plugins.platforms.discord.adapter import _remember_channel_is_forum, _standalone_send
+from plugins.platforms.discord.adapter import _build_allowed_mentions, _remember_channel_is_forum, _standalone_send
 
 
 def _resp(status, json_data=None, text_data=None):
@@ -127,7 +127,27 @@ def test_no_caption_non_forum_keeps_separate_text():
         assert res["success"] is True
         # Two POSTs: the text content message, then the media upload.
         assert len(calls) == 2
-        assert calls[0][1] == {"content": "hello"}
+        assert calls[0][1] == {"content": "hello", "allowed_mentions": _build_allowed_mentions({}).to_dict()}
         assert calls[1][0].endswith("/messages")
     finally:
         os.unlink(img)
+
+
+def test_formatted_caption_through_platform_sender(tmp_path):
+    from gateway.config import Platform
+    from gateway.outbound.send import _send_to_platform
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    image = tmp_path / "photo.png"
+    image.write_bytes(b"x")
+    _remember_channel_is_forum("999000333", False)
+    session_ctx, calls = _session_with([_resp(200, {"id": "m1"})])
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        result = asyncio.run(_send_to_platform(
+            Platform.DISCORD, _pconfig(), "999000333", "#### Caption\n---\nDetails",
+            media_files=[(str(image), False)],
+        ))
+    assert result["success"] is True
+    assert len(calls) == 1
+    assert _payload_json_content(calls[0][2]) == "### Caption\nDetails"

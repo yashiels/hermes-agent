@@ -11,6 +11,7 @@ Pure ``re``/dataclasses: core imports this module before any adapter is material
 """
 
 from dataclasses import dataclass
+from typing import Callable
 
 NOT_EXPLICIT = object()  # sentinel: stop parsing, target is NOT explicit (skip generic rules)
 
@@ -60,3 +61,5 @@ class StandaloneSendPolicy:
     # Media goes through the live gateway adapter (else the plugin's standalone sender), chunked, with
     # the files on the final chunk (WeCom: media needs the bot's one live WebSocket).
     media_via_adapter: bool = False
+
+    formatter: Callable[[str], str] | None = None

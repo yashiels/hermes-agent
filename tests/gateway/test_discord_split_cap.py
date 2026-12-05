@@ -140,3 +140,27 @@ class TestEditOverflowDeliversEveryChunk:
         chunks = adapter.truncate_message(adapter.format_message(content), MAX)
         assert edits == chunks[:1]
         assert sends == chunks[1:]
+
+
+@pytest.mark.asyncio
+async def test_standalone_reply_file_contains_formatted_text(monkeypatch):
+    from pathlib import Path
+
+    from gateway.config import Platform
+    from gateway.outbound import send
+    from plugins.platforms.discord.render import format_discord_message
+    from plugins.platforms.discord.send_targets import SEND_ENTRY_KWARGS
+
+    content = "#### Title\n---\n" + _huge_content()
+    uploads = []
+
+    async def sender(pconfig, chat_id, message, **kwargs):
+        uploads.append((message, Path(kwargs["media_files"][0][0]).read_text()))
+        return {"success": True, "message_id": "file1"}
+
+    monkeypatch.setattr(send, "_standalone_send_policy", lambda name: SEND_ENTRY_KWARGS["standalone_send"])
+    monkeypatch.setattr(send, "_plugin_standalone_sender", lambda *args, **kwargs: (sender, None))
+    monkeypatch.setattr(send, "_platform_max_length", lambda platform: MAX)
+    result = await send._send_to_platform(Platform.DISCORD, PlatformConfig(), "555", content)
+    assert result["success"] is True
+    assert uploads == [("", format_discord_message(content))]
