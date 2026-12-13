@@ -6,6 +6,7 @@ Re-exported from ``plugins.platforms.discord.adapter`` (callers and tests import
 from typing import Any, Optional
 
 from agent.deadline import MAX_SAFE_TIMEOUT_S
+from gateway.platforms._shared import extra_or_secret
 
 
 def _read_dm_role_auth_guild() -> Optional[int]:
@@ -73,3 +74,23 @@ def _resolve_exec_approval_admin_gate(config_extra: Optional[dict]) -> tuple[boo
     except Exception:
         admin_ids = set()
     return (True, admin_ids)
+
+
+def mention_flags(extra: Optional[dict]) -> dict[str, bool]:
+    configured = (extra or {}).get("allow_mentions")
+    configured = configured if isinstance(configured, dict) else {}
+
+    def _b(name: str, key: str, default: bool) -> bool:
+        # Explicit (scoped) env → this profile's YAML → safe default; a scoped miss never reads
+        # another profile's bridged env, and an explicit ``=false`` beats ``everyone: true``.
+        raw = extra_or_secret(configured, key, name, None)
+        if raw is None:
+            return default
+        return raw if isinstance(raw, bool) else str(raw).strip().lower() in {"true", "1", "yes", "on"}
+
+    return {
+        "everyone": _b("DISCORD_ALLOW_MENTION_EVERYONE", "everyone", False),
+        "roles": _b("DISCORD_ALLOW_MENTION_ROLES", "roles", False),
+        "users": _b("DISCORD_ALLOW_MENTION_USERS", "users", True),
+        "replied_user": _b("DISCORD_ALLOW_MENTION_REPLIED_USER", "replied_user", True),
+    }

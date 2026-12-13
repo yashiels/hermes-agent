@@ -19,6 +19,7 @@ from plugins.platforms.discord.adapter import _remember_channel_is_forum, _stand
 def _resp(status, json_data=None, text_data=None):
     r = AsyncMock()
     r.status = status
+    r.headers = {}
     body = json.dumps(json_data or {}).encode() if json_data is not None else (text_data or "").encode()
     r.json = AsyncMock(return_value=json_data or {})
     r.text = AsyncMock(return_value=text_data or "")
@@ -55,8 +56,8 @@ def _session_with(responses):
     return session_ctx, calls
 
 
-def _pconfig():
-    return SimpleNamespace(token="bot-token", extra={})
+def _pconfig(extra=None):
+    return SimpleNamespace(token="bot-token", extra=extra or {})
 
 
 def _tmpfile(suffix):
@@ -66,8 +67,8 @@ def _tmpfile(suffix):
     return f.name
 
 
-def _payload_json_content(form_data):
-    """Extract the 'content' from a FormData's payload_json field, if any."""
+def _payload_json(form_data):
+    """Extract a FormData's payload_json field, if any."""
     for field in getattr(form_data, "_fields", []):
         # aiohttp FormData stores (type_options_dict, headers, value)
         try:
@@ -76,7 +77,7 @@ def _payload_json_content(form_data):
         except (IndexError, TypeError):
             continue
         if type_opts.get("name") == "payload_json":
-            return json.loads(value).get("content")
+            return json.loads(value)
     return None
 
 
@@ -101,7 +102,7 @@ def test_caption_rides_media_non_forum():
         assert len(calls) == 1
         url, _json, data = calls[0]
         assert url.endswith("/messages")
-        assert _payload_json_content(data) == "2-bedroom floor plan"
+        assert _payload_json(data) == {"content": "2-bedroom floor plan", "allowed_mentions": _default_mentions()}
     finally:
         os.unlink(img)
 
@@ -127,7 +128,141 @@ def test_no_caption_non_forum_keeps_separate_text():
         assert res["success"] is True
         # Two POSTs: the text content message, then the media upload.
         assert len(calls) == 2
-        assert calls[0][1] == {"content": "hello"}
+        assert calls[0][1] == {"content": "hello", "allowed_mentions": _default_mentions()}
         assert calls[1][0].endswith("/messages")
+        assert _payload_json(calls[1][2]) == {"allowed_mentions": _default_mentions()}
     finally:
         os.unlink(img)
+
+
+def test_formatted_caption_through_platform_sender(tmp_path):
+    from gateway.config import Platform
+    from gateway.outbound.send import _send_to_platform
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    image = tmp_path / "photo.png"
+    image.write_bytes(b"x")
+    _remember_channel_is_forum("999000333", False)
+    session_ctx, calls = _session_with([_resp(200, {"id": "m1"})])
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        result = asyncio.run(_send_to_platform(
+            Platform.DISCORD, _pconfig(), "999000333", "#### Caption\n---\nDetails",
+            media_files=[(str(image), False)],
+        ))
+    assert result["success"] is True
+    assert len(calls) == 1
+    assert _payload_json(calls[0][2])["content"] == "### Caption\nDetails"
+
+
+def _default_mentions():
+    return {"parse": ["users"], "replied_user": True}
+
+
+def test_thread_reply_carries_allowed_mentions():
+    session_ctx, calls = _session_with([_resp(200, {"id": "m2"})])
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        result = asyncio.run(
+            _standalone_send(_pconfig(), "111222", "hi there", thread_id="555")
+        )
+    assert result["success"] is True
+    assert calls[0][0] == "https://discord.com/api/v10/channels/555/messages"
+    assert calls[0][1] == {"content": "hi there", "allowed_mentions": _default_mentions()}
+
+def test_mentions_respect_config_override():
+    chat_id = "111333"
+    _remember_channel_is_forum(chat_id, False)
+    extra = {"allow_mentions": {"everyone": True}}
+    session_ctx, calls = _session_with([_resp(200, {"id": "m3"})])
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        result = asyncio.run(_standalone_send(_pconfig(extra), chat_id, "ping"))
+    assert result["success"] is True
+    assert calls[0][1]["allowed_mentions"] == {"parse": ["everyone", "users"], "replied_user": True}
+
+def test_missing_media_caption_fallback_carries_allowed_mentions():
+    chat_id = "111444"
+    _remember_channel_is_forum(chat_id, False)
+    session_ctx, calls = _session_with([_resp(200, {"id": "m4"})])
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        result = asyncio.run(
+            _standalone_send(
+                _pconfig(), chat_id, "",
+                media_files=[("/does/not/exist.png", False)],
+                caption="look at this",
+            )
+        )
+    assert result["success"] is True
+    assert calls[-1][1] == {"content": "look at this", "allowed_mentions": _default_mentions()}
+
+
+def test_forum_without_media_carries_allowed_mentions():
+    thread_data = {"id": "t1", "message": {"id": "sm1"}}
+    session_ctx, calls = _session_with([_resp(200, thread_data)])
+    with patch("aiohttp.ClientSession", return_value=session_ctx), \
+         patch("gateway.channel_directory.lookup_channel_type", return_value="forum"):
+        result = asyncio.run(_standalone_send(_pconfig(), "forum_ch", "Hello forum"))
+    assert result["success"] is True
+    _url, body, _data = calls[0]
+    assert body["message"] == {"content": "Hello forum", "allowed_mentions": _default_mentions()}
+
+def test_forum_with_media_payload_json_carries_allowed_mentions(tmp_path):
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"\x89PNG")
+    thread_data = {"id": "t2", "message": {"id": "sm2"}}
+    session_ctx, calls = _session_with([_resp(200, thread_data)])
+    with patch("aiohttp.ClientSession", return_value=session_ctx), \
+         patch("gateway.channel_directory.lookup_channel_type", return_value="forum"):
+        result = asyncio.run(
+            _standalone_send(
+                _pconfig(), "forum_ch", "starter text", media_files=[(str(img), False)],
+            )
+        )
+    assert result["success"] is True
+    payload = _payload_json(calls[0][2])
+    assert payload["message"]["content"] == "starter text"
+    assert payload["message"]["allowed_mentions"] == _default_mentions()
+
+
+def test_long_message_chunks_on_formatted_length():
+    from gateway.config import Platform
+    from gateway.outbound.send import _send_to_platform
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    chat_id = "222222"
+    _remember_channel_is_forum(chat_id, False)
+    filler = "x" * 2400
+    content = f"#### Heading\n{filler}\n\n---\n\nTail."
+    session_ctx, calls = _session_with(
+        [_resp(200, {"id": "c1"}), _resp(200, {"id": "c2"}), _resp(200, {"id": "c3"})]
+    )
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        result = asyncio.run(
+            _send_to_platform(Platform.DISCORD, _pconfig(), chat_id, content)
+        )
+    assert result["success"] is True
+    assert len(calls) >= 2
+    full_text = "".join(call[1]["content"] for call in calls)
+    assert "####" not in full_text
+    assert "\n---\n" not in full_text
+    assert full_text.startswith("### ")
+    assert "Heading" in full_text
+    assert "Tail." in full_text
+    for call in calls:
+        assert call[1]["allowed_mentions"] == _default_mentions()
+
+
+def test_discarded_rules_do_not_trigger_a_split():
+    from gateway.config import Platform
+    from gateway.outbound.send import _send_to_platform
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    chat_id = "222333"
+    _remember_channel_is_forum(chat_id, False)
+    content = "#### Heading\n" + "---\n" * 600 + "Tail."
+    session_ctx, calls = _session_with([_resp(200, {"id": "m1"})])
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        result = asyncio.run(_send_to_platform(Platform.DISCORD, _pconfig(), chat_id, content))
+    assert result["success"] is True
+    assert [call[1] for call in calls] == [{"content": "### Heading\nTail.", "allowed_mentions": _default_mentions()}]
