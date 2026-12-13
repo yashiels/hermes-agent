@@ -273,6 +273,12 @@ def resolve_plugin_command_result(result: Any) -> Any:
     return outcome.get("value")
 
 
+class _PluginHookResult(dict):
+    def __init__(self, result: dict, plugin_name: str):
+        super().__init__(result)
+        self.plugin_name = plugin_name
+
+
 class PluginDispatchMixin:
     _hook_owners: dict[tuple[str, int], str]
 
@@ -330,6 +336,11 @@ class PluginDispatchMixin:
         owner = owners.get((hook_name, id(cb)))
         return owner if isinstance(owner, str) and owner else None
 
+    def _attributed_hook_result(self, hook_name: str, result: Any, callback: Callable) -> Any:
+        if hook_name == "pre_tool_call" and isinstance(result, dict):
+            return _PluginHookResult(result, self._tracked_hook_owner(hook_name, callback) or "")
+        return result
+
     def _hook_owner_label(self, hook_name: str, cb: Callable) -> str:
         """Real owning plugin id for logs; falls back to unwrapped callback module for untracked callbacks."""
         owner = self._tracked_hook_owner(hook_name, cb)
@@ -373,7 +384,7 @@ class PluginDispatchMixin:
                 else:
                     ret = self._invoke_hook_callback(cb, kwargs)
                 if ret is not None:
-                    results.append(ret)
+                    results.append(self._attributed_hook_result(hook_name, ret, cb))
             except (Exception, SystemExit) as exc:  # health: allow BLE001 -- moved from invoke_hook: plugin callbacks are untrusted; each failure is reported and isolated
                 self._report_hook_failure(hook_name, cb, kwargs, exc)
                 if failed is not None:
@@ -636,14 +647,15 @@ class PluginDispatchMixin:
         the user first, so this profile's replies are not streamed (:meth:`holds_stream`)."""
         from hermes_cli.plugins import VALID_HOOKS
 
-        handle = context._track_callback("hook", hook_name, callback, self._hooks, VALID_HOOKS)
+        tracked_callback = functools.partial(callback) if hook_name == "pre_tool_call" else callback
+        handle = context._track_callback("hook", hook_name, tracked_callback, self._hooks, VALID_HOOKS)
         plugin_id = getattr(context, "plugin_id", None)
         manifest_name = getattr(getattr(context, "manifest", None), "name", None)
         owner = plugin_id if isinstance(plugin_id, str) and plugin_id else (
             manifest_name if isinstance(manifest_name, str) and manifest_name else None
         )
         if owner is not None:
-            self._hook_owners[(hook_name, id(callback))] = owner
+            self._hook_owners[(hook_name, id(tracked_callback))] = owner
         if hold_stream and hook_name != STREAM_HOLDING_HOOK:
             logger.warning("Plugin '%s' set hold_stream on '%s'; only %s rewrites the reply, ignored",
                            context.manifest.name, hook_name, STREAM_HOLDING_HOOK)
@@ -708,7 +720,7 @@ class PluginDispatchMixin:
                 if inspect.isawaitable(ret):
                     ret = await (asyncio.wait_for(ret, timeout) if use_timeout else ret)
                 if ret is not None:
-                    results.append(ret)
+                    results.append(self._attributed_hook_result(hook_name, ret, cb))
             except TimeoutError:
                 logger.warning(
                     "Hook '%s' callback %s (plugin '%s') timed out after %.0fs",

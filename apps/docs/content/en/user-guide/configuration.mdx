@@ -3295,6 +3295,38 @@ Smart mode is particularly useful for reducing approval fatigue — it lets the 
 Setting `approvals.mode: off` disables all safety checks for terminal commands. Only use this in trusted, sandboxed environments.
 :::
 
+### Plugin-rule approvals
+
+Plugin hooks can request a human decision for a tool call. Prompts display the
+redacted command or target. Approve once or for the current session. Plugin rules
+stored in `command_allowlist` are ignored.
+
+`approvals.plugin_rule_exemptions` defaults to `{}`. To opt in, list the registered
+`jev-judge` plugin, its terminal rule, and the command families to exempt.
+
+```yaml
+approvals:
+  plugin_rule_exemptions:
+    rule_keys: ["plugin_rule:terminal"]
+    plugins: ["jev-judge"]
+    gh_owners: ["example-org"]
+    git_local: true
+```
+
+- `gh_owners` accepts explicit repositories under the listed GitHub owners.
+  `git_local` allows selected local Git operations, including fetch, status,
+  log, and worktree add or list.
+- `acpx` constrains dispatch with `agents`, `repo_roots`, `prompts`,
+  `prompt_round_files`, and `cursor_models`.
+- `readonly_commands` supports `gh_auth_status` and `gmail_get` entries pinned
+  by absolute `script` path, `sha256`, and `max_chars`.
+- `ssh_hosts` lists exact SSH aliases. `oracle` lists approved `scripts` and
+  `file_roots` with absolute paths.
+
+Hard floors and deny rules apply first. Every command segment must qualify, and
+malformed policies, unmatched commands, and independent approval requests retain
+the normal approval flow. The plugin identity comes from the registered callback.
+
 ### Denial circuit breaker
 
 `approvals.denial_breaker_threshold` (default `3`) guards against the agent retrying variations of a command the smart-approval reviewer keeps denying — each retry burns another guardian LLM call. After that many consecutive denials in a session, the deny message escalates to a hard-stop instruction telling the agent to stop, report the blocked operation, and ask you to run it manually or `/approve`. Any approval resets the count; set `0` to disable:
