@@ -641,8 +641,10 @@ def _discord_ready_timeout_seconds() -> float:
 
 from plugins.platforms.discord.adapter_config_readers import (
     _DISCORD_PROMPT_TIMEOUT_DEFAULT, _DISCORD_PROMPT_TIMEOUT_MIN, _read_discord_prompt_timeout, _read_dm_role_auth_guild,
-    _resolve_exec_approval_admin_gate, mention_flags)
-from plugins.platforms.discord.adapter_exec_approval_view import build_exec_approval_view
+    _resolve_exec_approval_admin_gate, mention_flags, standalone_mentions, status_card_flags)
+from plugins.platforms.discord.adapter_exec_approval_view import build_exec_approval_view, send_exec_approval_prompt
+from plugins.platforms.discord.adapter_status_cards import DiscordStatusCardsMixin
+from plugins.platforms.discord.reaction_controls import handle_raw_reaction_add
 from plugins.platforms.discord.adapter_component_auth import opener_refusal
 
 
@@ -669,7 +671,7 @@ from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
 
 
-class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
+class DiscordAdapter(DiscordStatusCardsMixin, DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
                      DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
@@ -802,6 +804,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # Telegram #58563 fix.
         self._last_overflow_preview: dict[tuple, str] = {}
         self._warned_fail_closed_default = False
+        self._init_status_cards()
 
     def _config_value(self, key: str, default: Any, *, env_key: Optional[str] = None) -> Any:
         """Resolve a liveness value from profile config, legacy env, or default."""
@@ -952,6 +955,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # DISPATCH stamp must not leak into this connection's liveness samples (#109521).
             # READY itself is a DISPATCH event, so a healthy connection stamps almost immediately.
             self._last_dispatched_event_monotonic = None
+            self._register_status_card_controls()
             adapter_self = self  # capture for closure
 
             @self._client.event
@@ -992,6 +996,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             @self._client.event
             async def on_message_delete(message: DiscordMessage):
                 await adapter_self._on_platform_message_delete(message)
+
+            @self._client.event
+            async def on_raw_reaction_add(payload):
+                await handle_raw_reaction_add(adapter_self, payload)
 
             @self._client.event
             async def on_thread_create(thread):
@@ -1609,6 +1617,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     async def disconnect(self) -> None:
         """Disconnect from Discord."""
         self._disconnecting = True
+        await self._cancel_card_hook_tasks()
         # Cancel the liveness probe first so it can't fire a spurious fatal/reconnect mid-teardown.
         await self._cancel_liveness_task()
         # Leave voice *before* cancelling the bot task: VoiceClient.disconnect() needs the main
@@ -1813,6 +1822,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if not self._client:
             return
         try:
+            if self.native_task_cards_enabled():
+                await self._reconcile_status_cards()
+                await self._load_status_card_history()
             sync_policy = self._get_discord_command_sync_policy()
             if sync_policy == "off":
                 logger.info("[%s] Skipping Discord slash command sync (policy=off)", self.name)
@@ -2566,6 +2578,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     await self._nonconversational_messages.mark_many(message_ids)
                 elif not _looks_like_nonconversational_history_message(content):
                     self._last_self_message_id[_target_id] = message_ids[-1]
+            self._register_reaction_run_messages(message_ids, metadata)
             # Connection-shaped failure (WS drop / closed session): use the ledger's runtime-retryable
             # marker so the reconnect sweep can replay this final response instead of stranding it until a
             # process restart (#95382 silent partial loss).
@@ -3879,7 +3892,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # Auto-register COMMAND_REGISTRY + plugin commands not yet on the tree. Native
         # commands above always survive the 100-command cap; reserve one slot for /skill.
         already_registered: set[str] = set()
-        slot_cap = _DISCORD_MAX_APP_COMMANDS - 1
+        menu_count = 0
+        if self._context_menus_enabled():
+            from plugins.platforms.discord.context_menus import message_context_menu_count, register_context_menus
+            menu_count = message_context_menu_count()
+        slot_cap = _DISCORD_MAX_APP_COMMANDS - 1 - menu_count
         dropped_over_cap = 0
 
         def _auto_register(name: str, description: str, args_hint: str) -> None:
@@ -3929,6 +3946,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         except Exception as e:
             logger.warning("Discord auto-register from plugin commands failed: %s", e)
         self._register_skill_group(tree)
+        if menu_count:
+            register_context_menus(self, tree)
         if dropped_over_cap:
             # One over-limit command makes Discord reject the entire sync (error 30032).
             logger.warning(
@@ -4974,42 +4993,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return max(0, super()._exec_approval_cmd_budget(description, smart_denied) - mention)
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
-        """Send an approval with content as its canonical payload and an embed for state."""
-        require_admin, admin_user_ids = _resolve_exec_approval_admin_gate(getattr(self.config, "extra", None))
-        choices = set(prompt.choices)
-        view = ExecApprovalView(
-            session_key=prompt.session_key, allowed_user_ids=self._allowed_user_ids,
-            allowed_role_ids=self._allowed_role_ids, require_admin=require_admin,
-            admin_user_ids=admin_user_ids, allow_permanent="always" in choices,
-            allow_session="session" in choices, smart_denied=prompt.smart_denied,
-            request_id=prompt.request_id, allow_once="once" in choices, approval_extra=getattr(self.config, "extra", None),
-        )
-        # Observe BEFORE sending, so a request that settles while the card is in flight still
-        # reports its real reason; ``pending_retire`` holds it until the card exists.
-        if view.request_id and not self._observe_exec_approval_settle(prompt.session_key, view):
-            view.pending_retire = "gone"  # already gone: how it ended is unknown
-
-        def _build(_channel):
-            content = prompt.text
-            mention_content = self._approval_mention_content()
-            if mention_content:
-                content = f"{mention_content}\n{content}"
-            embed = discord.Embed(
-                title=_truncate_discord_component_text(f"⚠️ {t('gateway.exec_approval.header')}", _DISCORD_EMBED_TITLE_LIMIT),
-                color=discord.Color.orange(),
-            )
-            send_kwargs: dict[str, Any] = {"content": content, "embed": embed, "view": view}
-            if mention_content:
-                allowed_mentions_cls = getattr(discord, "AllowedMentions", None)
-                if allowed_mentions_cls is not None:
-                    send_kwargs["allowed_mentions"] = allowed_mentions_cls(
-                        users=True, roles=False, everyone=False, replied_user=False,
-                    )
-            return send_kwargs, view
-        result = await self._send_prompt(prompt.chat_id, prompt.metadata, _build)
-        if result.success and view.pending_retire:
-            await view.retire(view.pending_retire)
-        return result
+        return await send_exec_approval_prompt(self, prompt, ExecApprovalView, discord)
 
     def _observe_exec_approval_settle(self, session_key: str, view) -> bool:
         """Retire ``view`` when its request settles (before it is sent: via ``view.pending_retire``)."""
@@ -6322,10 +6306,7 @@ async def _standalone_send(
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
         auth_headers = {"Authorization": f"Bot {token}"}
         json_headers = {**auth_headers, "Content-Type": "application/json"}
-        flags = mention_flags(getattr(pconfig, "extra", None))
-        mentions: dict[str, Any] = {"parse": [key for key in ("everyone", "users", "roles") if flags[key]]}
-        if flags["replied_user"]:
-            mentions["replied_user"] = True
+        mentions = standalone_mentions(getattr(pconfig, "extra", None))
         media_files = media_files or []
         warnings = []
         if thread_id:
@@ -6527,6 +6508,7 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
                 _env_default(f"DISCORD_ALLOW_MENTION_{yaml_key.upper()}", str(allow_mentions_cfg[yaml_key]).lower())
     # reply_to_mode: top-level preferred, falls back to extra; YAML 1.1 parses bare 'off' as False.
     _discord_extra = discord_cfg.get("extra") if isinstance(discord_cfg.get("extra"), dict) else {}
+    seeded_extra.update(status_card_flags(discord_cfg))
     _discord_rtm = discord_cfg["reply_to_mode"] if "reply_to_mode" in discord_cfg else _discord_extra.get("reply_to_mode")
     if _discord_rtm is not None:
         _env_default("DISCORD_REPLY_TO_MODE", "off" if _discord_rtm is False else str(_discord_rtm).lower())

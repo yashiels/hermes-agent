@@ -5,12 +5,31 @@ be installed lazily after the adapter module is imported.
 """
 import asyncio
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from agent.i18n import t
-from plugins.platforms.discord.adapter_config_readers import _read_discord_prompt_timeout
+from gateway.platforms.base import ExecApprovalPrompt, SendResult
+from plugins.platforms.discord.adapter_config_readers import _read_discord_prompt_timeout, _resolve_exec_approval_admin_gate
 
 logger = logging.getLogger(__name__)
+
+
+_APPROVAL_STYLE = {
+    "once": ("platform.discord.approval.resolved_once", "green"),
+    "session": ("platform.discord.approval.resolved_session", "blue"),
+    "always": ("platform.discord.approval.resolved_always", "purple"),
+    "deny": ("platform.discord.approval.resolved_deny", "red"),
+}
+
+
+def approval_style(discord, choice: str) -> tuple[str, Any]:
+    label, color = _APPROVAL_STYLE.get(choice, _APPROVAL_STYLE["deny"])
+    return label, getattr(discord.Color, color)()
+
+
+def approval_resolution_appearance(discord, choice: str, actor: str) -> tuple[Any, str]:
+    label, color = approval_style(discord, choice)
+    return color, t("platform.discord.approval.by_user", label=t(label), user=actor)
 
 
 def build_exec_approval_view(discord, base, *, unauthorized):
@@ -24,10 +43,14 @@ def build_exec_approval_view(discord, base, *, unauthorized):
             require_admin: bool = False, admin_user_ids: Optional[set] = None,
             allow_permanent: bool = True, allow_session: bool = True, smart_denied: bool = False,
             request_id: Optional[str] = None, allow_once: bool = True, approval_extra: Optional[dict] = None,
+            approval_state_callback=None, lock_registry=None,
         ):
             super().__init__(allowed_user_ids, allowed_role_ids, timeout=_read_discord_prompt_timeout())
             self.session_key = session_key
             self.request_id = request_id
+            self.approval_state_callback = approval_state_callback
+            self._lock_registry = lock_registry
+            self._click_lock = asyncio.Lock()
             self.pending_retire: Optional[str] = None  # settle reason that arrived before the card was sent
             self._backend_settled = False
             self._retire_lock = asyncio.Lock()
@@ -70,8 +93,15 @@ def build_exec_approval_view(discord, base, *, unauthorized):
                 )
             return False
 
+        async def _restore_status_card(self):
+            if self.approval_state_callback is not None:
+                await self.approval_state_callback()
+
         async def on_timeout(self):
-            await self.retire("timeout", backend_settled=False)
+            try:
+                await self.retire("timeout", backend_settled=False)
+            finally:
+                await self._restore_status_card()
 
         async def retire(self, reason="resolved", *, backend_settled=True):
             """Disable a card when its particular backend request is no longer pending."""
@@ -91,8 +121,23 @@ def build_exec_approval_view(discord, base, *, unauthorized):
                 }.get(reason, "platform.discord.slash_confirm.resolved_cancel"))
                 # The timeout notice edits only the content, so it never restores the controls.
                 await self._expire_embed(footer, keep_controls=False)
+                await self._restore_status_card()
 
-        async def _resolve(self, interaction: discord.Interaction, choice: str, color: discord.Color, label_key: str):
+        async def _resolve(self, interaction: discord.Interaction, choice: str, color=None, label_key=None):
+            message = getattr(interaction, "message", None) or self._message
+            message_id = getattr(message, "id", None)
+            lock = (self._lock_registry.lock_for(message_id)
+                    if self._lock_registry is not None and message_id is not None else self._click_lock)
+            if label_key is None:
+                label_key, default_color = approval_style(discord, choice)
+                if color is None:
+                    color = default_color
+            async with lock:
+                await self._resolve_locked(interaction, choice, color, label_key)
+                if self.resolved and self._lock_registry is not None and message_id is not None:
+                    self._lock_registry.discard(message_id)
+
+        async def _resolve_locked(self, interaction: discord.Interaction, choice: str, color: discord.Color, label_key: str):
             """Resolve the approval via the gateway approval queue and update the embed."""
             if not await self._gate(
                 interaction, resolved_msg=t("platform.discord.approval.already_resolved"),
@@ -150,6 +195,8 @@ def build_exec_approval_view(discord, base, *, unauthorized):
                     self._backend_settled = False
                     await self.retire("resolved")
                 raise
+            finally:
+                await self._restore_status_card()
 
         # Decorator labels are placeholders; ``_localize_buttons`` in __init__ sets the real text.
         @discord.ui.button(label="Allow Once", style=discord.ButtonStyle.green)
@@ -169,3 +216,55 @@ def build_exec_approval_view(discord, base, *, unauthorized):
             await self._resolve(interaction, "deny", discord.Color.red(), "platform.discord.approval.resolved_deny")
 
     return ExecApprovalView
+
+
+async def send_exec_approval_prompt(self, prompt: ExecApprovalPrompt, view_type, discord) -> SendResult:
+    """Send an approval with content as its canonical payload and an embed for state."""
+    from plugins.platforms.discord.adapter import _DISCORD_EMBED_TITLE_LIMIT, _truncate_discord_component_text
+
+    await self._set_status_card_approval(prompt.metadata, True)
+
+    async def restore_running() -> None:
+        await self._set_status_card_approval(prompt.metadata, False)
+
+    require_admin, admin_user_ids = _resolve_exec_approval_admin_gate(getattr(self.config, "extra", None))
+    choices = set(prompt.choices)
+    view = view_type(
+        session_key=prompt.session_key, allowed_user_ids=self._allowed_user_ids,
+        allowed_role_ids=self._allowed_role_ids, require_admin=require_admin,
+        admin_user_ids=admin_user_ids, allow_permanent="always" in choices,
+        allow_session="session" in choices, smart_denied=prompt.smart_denied,
+        request_id=prompt.request_id, allow_once="once" in choices, approval_extra=getattr(self.config, "extra", None),
+        approval_state_callback=restore_running,
+        lock_registry=self._reaction_registry if self.reaction_controls_enabled() else None,
+    )
+    # Observe BEFORE sending, so a request that settles while the card is in flight still
+    # reports its real reason; ``pending_retire`` holds it until the card exists.
+    if view.request_id and not self._observe_exec_approval_settle(prompt.session_key, view):
+        view.pending_retire = "gone"  # already gone: how it ended is unknown
+
+    def _build(_channel):
+        content = prompt.text
+        mention_content = self._approval_mention_content()
+        if mention_content:
+            content = f"{mention_content}\n{content}"
+        embed = discord.Embed(
+            title=_truncate_discord_component_text(f"⚠️ {t('gateway.exec_approval.header')}", _DISCORD_EMBED_TITLE_LIMIT),
+            color=discord.Color.orange(),
+        )
+        send_kwargs: dict[str, Any] = {"content": content, "embed": embed, "view": view}
+        if mention_content:
+            allowed_mentions_cls = getattr(discord, "AllowedMentions", None)
+            if allowed_mentions_cls is not None:
+                send_kwargs["allowed_mentions"] = allowed_mentions_cls(
+                    users=True, roles=False, everyone=False, replied_user=False,
+                )
+        return send_kwargs, view
+    result = await self._send_prompt(prompt.chat_id, prompt.metadata, _build)
+    if not result.success:
+        await restore_running()
+    else:
+        await self._register_approval_reactions(prompt.session_key, result.message_id, view)
+    if result.success and view.pending_retire:
+        await view.retire(view.pending_retire)
+    return result

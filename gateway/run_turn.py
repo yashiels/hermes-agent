@@ -43,7 +43,7 @@ from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from gateway.run_turn_runner import run_turn_stream_consumer
 from hermes_constants import get_hermes_home_override
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from utils import base_url_hostname
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -144,11 +144,13 @@ def hygiene_no_commit_reason(agent) -> str:
 
 from gateway.run_turn_prepare import GatewayTurnPrepareMixin
 from gateway.run_background import GatewayBackgroundMixin
+from gateway.platforms.base_run_controls import run_metadata, turn_outcome
+from gateway.run_turn_controls import GatewayTurnControlsMixin, update_card_activity
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 
 
-class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
+class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnControlsMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
 
@@ -194,6 +196,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # turn preparation gates have passed when the agent runner is entered.
             event._heartbeat_execution_started = True
             _turn_channel_prompt, _turn_source = channel
+            runner = cast("GatewayRunner", self)
+            hermes_run = runner._new_adapter_run_token(_turn_source, session_key, run_generation)
+            if hermes_run is not None:
+                event._hermes_run, event._hermes_turn_outcome = hermes_run, "failed"
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
@@ -210,7 +216,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
+                **({"hermes_run": hermes_run} if hermes_run is not None else {}),
             )
+            if hermes_run is not None:
+                event._hermes_turn_outcome = turn_outcome(
+                    runner._is_session_run_current(_quick_key, run_generation), agent_result,
+                )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
 
             # A queued (/queue) chain answered the LAST message of the chain: the outer final send (bracketed
@@ -868,16 +879,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # cards stay on for unconfigured installs, but an operator who WRITES ``tool_progress: off``
         # (global, platform override, or legacy overrides) has asked for no tool progress at all and
         # gets no cards either. Every other explicit mode keeps the card lane.
-        _native_slack_task_cards = False
-        if (
-            source.platform == Platform.SLACK
-            and hasattr(adapter, "native_task_cards_enabled")
-            and not (_tool_progress_explicit and progress_mode == "off") and not bot_peer
-        ):
-            try:
-                _native_slack_task_cards = bool(adapter.native_task_cards_enabled())
-            except Exception:
-                logger.debug("Slack native task-card config check failed", exc_info=True)
+        _native_slack_task_cards = not bot_peer and self._native_task_cards_enabled_for_turn(
+            adapter, _tool_progress_explicit, progress_mode,
+        )
         return self._RunAgentDisplay(
             user_config=user_config, platform_key=platform_key, enabled_toolsets=enabled_toolsets,
             disabled_toolsets=disabled_toolsets, resolve_display_setting=resolve_display_setting,
@@ -1007,7 +1011,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             ),
             platform=source.platform,
         )
-        if _native_slack_task_cards:
+        if _native_slack_task_cards and source.platform == Platform.DISCORD and source.user_id:
+            _progress_metadata = {**(_progress_metadata or {}), "owner_user_id": source.user_id}
+        if _native_slack_task_cards and source.platform == Platform.SLACK:
             # chat.startStream in channels requires the recipient team/user pair; harmless elsewhere.
             _progress_metadata = dict(_progress_metadata or {})
             if source.scope_id:
@@ -1761,103 +1767,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # A background task that died of a real error must not abort the cleanup path.
                     logger.debug("background turn task failed during cleanup", exc_info=True)
 
-    async def _run_agent_mark_streamed_delivery(self, response: Any, turn_ctx: TurnContext) -> None:
-        """Set ``response["already_sent"]`` when streaming already delivered the final reply.
-
-        Never when the agent failed (unseen error), on "(empty)", or on a finite (`-z`, `chat -q`) turn:
-        its viewer prints only the completion text, never the deltas (#139666). Both flags reflect call
-        success, not content: a mismatch with the recorded turn-final payload never suppresses."""
-        from gateway.run_turn_final_reconcile import edit_streamed_message, owns_reconcilable_preview
-        from gateway.session_finite import finite_turn_required
-        _sc, source, session_key = turn_ctx.stream_consumer_holder[0], turn_ctx.source, turn_ctx.session_key
-        if not isinstance(response, dict) or response.get("failed") or finite_turn_required() is True:
-            return
-        _final = response.get("final_response") or ""
-        _is_empty_sentinel = not _final or _final == "(empty)"
-        # response_previewed: only suppress if that EXACT text was delivered, not unrelated commentary.
-        # Unrelated commentary/progress must not be mistaken for the final response (#14238).
-        _previewed = bool(response.get("response_previewed"))
-        _content_delivered = bool(_sc and getattr(_sc, "final_content_delivered", False))
-        # #71643: a *successful* finalize edit can still carry only the last preview snapshot — deltas
-        # generated between that edit and stream completion never reach any API call, and both suppression
-        # flags are set from the call's success rather than its content. Reconcile the consumer's recorded
-        # turn-final payload against the completed response: on a demonstrable mismatch (False) neither
-        # final_response_sent nor final_content_delivered may suppress the normal final send. False also
-        # covers payload-less multi-message split delivery (#78541). None (no record on a non-split legacy
-        # path) keeps legacy trust; the failed-finalize family (#51828 / #33793) is unaffected because those
-        # paths leave the flags False or record the complete fallback payload.
-        _stale_finalized = False
-        if _content_delivered and not _is_empty_sentinel:
-            _matcher = getattr(_sc, "delivered_final_matches", None)
-            if callable(_matcher):
-                with suppress(Exception):
-                    _stale_finalized = _matcher(_final) is False
-            if _stale_finalized:
-                _content_delivered = False
-        # Plugin hooks may append content after streaming finished — then send the final version.
-        _transformed = bool(response.get("response_transformed"))
-        # Suppress the normal send only when the actual final reply reached the user.
-        _streamed = self._run_agent_stream_confirmed_final_delivery(_sc, _final, previewed=_previewed)
-        if _is_empty_sentinel:
-            return
-        _sk = session_key or "?"
-        if not _transformed and (_streamed or _content_delivered):
-            logger.info("Suppressing normal final send for session %s: final delivery already confirmed (streamed=%s previewed=%s content_delivered=%s).", _sk, _streamed, _previewed, _content_delivered)
-            # A stream send counted as shown on a timeout may be lost: the ledger resends it marked.
-            response["already_sent"], response["delivery_uncertain"] = True, getattr(_sc, "delivery_uncertain", False) is True
-        elif not _transformed and _stale_finalized and _sc is not None:
-            # Stale finalize: edit the streamed message up to the complete response (on failure the
-            # normal send delivers). Not for split delivery — message_id is only the LAST chunk.
-            _sc_msg_id = _sc.message_id
-            if getattr(_sc, "_turn_split_delivery", False):
-                logger.info(
-                    "Stale streamed finalize detected for session %s on a multi-message split; skipping the in-place reconciliation edit and delivering the complete response via normal final send (#78541).",
-                    _sk,
-                )
-            elif _sc_msg_id and _sc_msg_id != "__no_edit__" and getattr(_sc, "adapter", None) is not None:
-                await edit_streamed_message(
-                    _sc, source, response, _final, sk=_sk,
-                    ok=("Reconciled stale streamed finalize for session %s: edited message %s with the complete response (#71643).", _sk, _sc_msg_id),
-                    fail_result="Stale-finalize reconciliation edit failed for session %s (%s); sending complete response via normal final send.",
-                    fail_exc="Stale-finalize reconciliation edit failed for session %s: %s; sending complete response via normal final send.",
-                )
-            else:
-                logger.info(
-                    "Stale streamed finalize detected for session %s with no editable message; delivering complete response via normal final send (#71643).",
-                    _sk,
-                )
-        elif _transformed and _sc is not None:
-            # Transformed after streaming: edit the streamed message instead of sending a duplicate.
-            if _sc.message_id:
-                await edit_streamed_message(
-                    _sc, source, response, response["final_response"], sk=_sk,
-                    ok=("Edited streamed message %s for session %s to include plugin-transformed content.", _sc.message_id, _sk),
-                    fail_result="Transformed-final edit failed for session %s (%s); sending transformed response via normal final send.",
-                    fail_exc="Failed to edit streamed message for session %s: %s",
-                )
-        elif not _transformed and owns_reconcilable_preview(_sc, getattr(source, "chat_id", ""), _final):
-            # Unconfirmed final, one real preview on screen (a flood-frozen bubble, a cancelled
-            # consumer): finish it in place; a plain final send would post the answer twice.
-            await edit_streamed_message(
-                _sc, source, response, _sc._clean_for_display(_final), sk=_sk,
-                ok=("Finished streamed preview %s in place for session %s (final not confirmed).", _sc.message_id, _sk),
-                fail_result="Unconfirmed-final preview edit failed for session %s (%s); sending normally.",
-                fail_exc="Unconfirmed-final preview edit failed for session %s: %s; sending normally.")
-        elif _sc is not None and getattr(_sc, "stream_deltas_enabled", True):
-            # DUPLICATE-RISK DIAGNOSTIC: a stream consumer existed but suppression did NOT fire; log
-            # the decision inputs ("signal never set" vs "ack-pending race"). Skipped for consumers
-            # never fed the final's deltas (interim-only wiring, #105341) — they cannot have raced
-            # the normal final send, so the warning would be a guaranteed false positive.
-            logger.warning(
-                "Normal final-send NOT suppressed despite active stream consumer for session %s: "
-                "streamed=%s previewed=%s content_delivered=%s transformed=%s final_len=%d — "
-                "possible duplicate send (see wecom ack-timeout RCA).",
-                _sk, _streamed, _previewed, _content_delivered, _transformed, len(_final),
-            )
-
     def _run_agent_bind_turn_wiring(
         self, turn_ctx: TurnContext, turn_runner: TurnRunner, source: SessionSource,
         event_message_id: Optional[str], _native_slack_task_cards: bool,
+        hermes_run: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
         """Resolve progress threading, then publish progress metadata and the sync→async bridges onto
         ``turn_ctx`` (the one-slot holders shared with run_sync's executor thread are TurnContext
@@ -1865,6 +1778,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         turn_ctx._progress_metadata, turn_ctx._progress_reply_to, _status_thread_metadata = (
             self._run_agent_progress_threading(source, event_message_id, _native_slack_task_cards)
         )
+        turn_ctx._progress_metadata = run_metadata(turn_ctx._progress_metadata, hermes_run)
+        _status_thread_metadata = run_metadata(_status_thread_metadata, hermes_run)
         # Bridges: sync step/event/status callbacks → async hooks.emit and adapter.send.
         turn_ctx._loop_for_step = asyncio.get_running_loop()
         turn_ctx._hooks_ref = self.hooks
@@ -1920,6 +1835,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         _parts.append(str(_action))
                     if _parts:
                         _status_detail = " — " + ", ".join(_parts)
+            if turn_ctx._native_slack_task_cards and await update_card_activity(
+                _notify_adapter, turn_ctx, _notify_start, _a,
+            ):
+                continue
             _heartbeat_text = (
                 disp._generic_status_phrase("status")
                 if _long_running_mode == "generic"
@@ -1963,6 +1882,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
         title_user_message: Optional[str] = None,
+        hermes_run: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -2008,7 +1928,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             voice_turn=str(getattr(message_type, "value", message_type) or "").lower() == "voice",
         )
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
-            turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
+            turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards, hermes_run,
         )
         self._voice_consult_mark_turn(turn_ctx, message_type)  # ty: ignore[missing-attribute]
         # No streaming TTS for a muted diagnostic wake (ours), a scheduled heartbeat, or a Grok
@@ -2060,6 +1980,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _notify_task=_notify_task, tracking_task=tracking_task, stream_task=stream_task,
             )
 
-        await self._run_agent_mark_streamed_delivery(response, turn_ctx)
+        await cast("GatewayRunner", self)._run_agent_mark_streamed_delivery(response, turn_ctx)
         register_bubble_cleanup(response, turn_ctx)
         return response

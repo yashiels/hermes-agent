@@ -94,3 +94,21 @@ def mention_flags(extra: Optional[dict]) -> dict[str, bool]:
         "users": _b("DISCORD_ALLOW_MENTION_USERS", "users", True),
         "replied_user": _b("DISCORD_ALLOW_MENTION_REPLIED_USER", "replied_user", True),
     }
+
+
+def standalone_mentions(extra: Optional[dict]) -> dict[str, Any]:
+    flags = mention_flags(extra)
+    mentions: dict[str, Any] = {"parse": [key for key in ("everyone", "users", "roles") if flags[key]]}
+    if flags["replied_user"]:
+        mentions["replied_user"] = True
+    return mentions
+
+
+def status_card_flags(discord_config: dict) -> dict:
+    extra = discord_config.get("extra")
+    nested = extra if isinstance(extra, dict) else {}
+    return {
+        key: discord_config.get(key, nested.get(key))
+        for key in ("native_task_cards", "reaction_controls", "context_menus")
+        if key in discord_config or key in nested
+    }

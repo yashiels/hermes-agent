@@ -437,6 +437,10 @@ class GatewayTurnProgressMixin:
         def visible_tasks(self) -> list[dict[str, str]]:
             return [self.tasks[task_id] for task_id in self.task_order[-8:]]
 
+        def history_tasks(self) -> tuple[list[dict[str, str]], int]:
+            selected_ids = self.task_order[-300:]
+            return [self.tasks[task_id] for task_id in selected_ids], len(self.task_order) - len(selected_ids)
+
         def fallback_text(self) -> str:
             labels = {"in_progress": t("gateway.progress.task_status_running"),
                       "complete": t("gateway.progress.task_status_complete"),
@@ -519,9 +523,15 @@ class GatewayTurnProgressMixin:
             if st.publication_suppressed:
                 return
         if not st.native_failed:
+            card_metadata = ctx._progress_metadata
+            if getattr(st.adapter, "native_task_card_full_history", False):
+                tasks, rows_omitted = st.history_tasks()
+                card_metadata = {**(card_metadata or {}), "status_card_rows_omitted": rows_omitted}
+            else:
+                tasks = st.visible_tasks()
             result = await st.adapter.send_native_task_card_progress(
-                chat_id=ctx.source.chat_id, tasks=st.visible_tasks(), title=t("gateway.progress.task_card_title"),
-                reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata, fallback_text=st.fallback_text(),
+                chat_id=ctx.source.chat_id, tasks=tasks, title=t("gateway.progress.task_card_title"),
+                reply_to=ctx._progress_reply_to, metadata=card_metadata, fallback_text=st.fallback_text(),
             )
             if getattr(result, "success", False):
                 return
@@ -544,6 +554,10 @@ class GatewayTurnProgressMixin:
                     "egress guard — suppressing the text fallback for the rest "
                     "of this turn (the destination is not approved)"
                 )
+                return
+            if (getattr(result, "retryable", False)
+                    and getattr(st.adapter, "native_task_card_retryable_failures_preserve_lane", False)):
+                logger.warning("Native task-card progress failed transiently: %s", getattr(result, "error", None))
                 return
             st.native_failed = True
             from gateway.run_turn_runner import _CARD_DESTINATION_REFUSALS

@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 
+from gateway.platforms.base_run_controls import run_metadata
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.session_envelope import restore_native
 from gateway.session_producer_lifecycle import (
@@ -12,6 +13,10 @@ from gateway.session_producer_lifecycle import (
 from hermes_cli.observability.shared_metrics_busy import (
     busy_turn_started, note_busy_admitted, note_busy_parked, settle_busy_arrival)
 from gateway.session_persistence import authority_persistence
+from gateway.session_run_lifecycle import (
+    bind_delivery_owner, cancel_delivery_owner, copy_run_context, finish_delivery,
+    finish_execution, release_delivery_owner, settle_run,
+)
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
 from hermes_cli.profile_env import is_process_home
@@ -104,10 +109,14 @@ async def admit_message(authority, event):
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
         return None if status == 'terminal' else pause_notice(authority, receipt.ref, 'unknown_execution')
+    run_owner = bind_delivery_owner(authority, receipt.admission_id, event, waiter)
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
     try:
         return await asyncio.shield(waiter)
+    except asyncio.CancelledError:
+        cancel_delivery_owner(run_owner, event)
+        raise
     except AuthorityRefusal as exc:
         row = admissions.get(admission_id=receipt.admission_id)
         if row is not None and row.status == 'terminal':
@@ -120,6 +129,7 @@ async def admit_message(authority, event):
     finally:
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
+        release_delivery_owner(authority, receipt.admission_id, run_owner)
 
 
 def _marker_adopters(authority):
@@ -378,7 +388,7 @@ async def execute_admission(authority, ref, row):
     token = executing_admission.set(True)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
     event._turn_marker_handoff = True
-    handed = False
+    handed = cancelled = False
     try:
         async with _admission_scope(authority, ref, home, row, event, captured):
             if is_api:
@@ -426,18 +436,23 @@ async def execute_admission(authority, ref, row):
             handed = True
             await _hand_over_turn_marker(authority, row['admission_id'], event)
             return response
+    except asyncio.CancelledError:
+        cancelled = True
+        event._hermes_turn_outcome = 'interrupted'
+        raise
     finally:
         if not native:
             # No adapter task awaits this turn to run its post-delivery callbacks: the drain runs them
             # once the turn settled and its reply went out (``fire_post_delivery``).
             _take_post_delivery(authority, row['admission_id'], event, route)
-        if not handed:
-            await _release_turn_marker(authority, event)
-        executing_admission.reset(token)
-        execution_result.reset(result_token)
-        api_execution.reset(api_token)
-        admission_author.reset(author_token)
-        viewer_turn.reset(viewer_token)
+        try:
+            await finish_execution(authority, row['admission_id'], event, home, handed=handed, cancelled=cancelled)
+        finally:
+            executing_admission.reset(token)
+            execution_result.reset(result_token)
+            api_execution.reset(api_token)
+            admission_author.reset(author_token)
+            viewer_turn.reset(viewer_token)
 
 
 def _adapter_turn(adapter, event):
@@ -513,6 +528,13 @@ async def _execution_scope(authority, home):
 
 
 async def deliver_settled(authority, admission_id):
+    try:
+        await _deliver_settled_response(authority, admission_id)
+    finally:
+        await settle_run(authority, admission_id)
+
+
+async def _deliver_settled_response(authority, admission_id):
     """Send a recovered no-waiter turn's reply after its terminal outcome committed. A send
     failure cannot rewrite that outcome; it is logged, and inference never runs again."""
     held = _held_markers(authority).pop(admission_id, None)
@@ -526,6 +548,7 @@ async def deliver_settled(authority, admission_id):
         adopter = _marker_adopters(authority).get(admission_id)
         if adopter is not None:
             _hand_back_delivery_choice(delivery[1], adopter)
+            copy_run_context(delivery[1], adopter)
         if held is not None and adopter is not None:
             _move_marker(held, adopter)
             adopter._hermes_run_generation = getattr(held, '_hermes_run_generation', None)
@@ -555,6 +578,21 @@ async def deliver_settled(authority, admission_id):
 
 
 async def deliver_response(adapter, event, session_key, response):
+    results = []
+    try:
+        return await _deliver_response(adapter, event, session_key, response, results)
+    except asyncio.CancelledError:
+        event._hermes_turn_outcome = 'interrupted'
+        raise
+    except Exception:
+        event._hermes_turn_outcome = 'failed'
+        raise
+    finally:
+        await finish_delivery(adapter, event, session_key, bool(results),
+                              any(getattr(result, 'success', False) for result in results))
+
+
+async def _deliver_response(adapter, event, session_key, response, results):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
@@ -565,10 +603,9 @@ async def deliver_response(adapter, event, session_key, response):
     # A Grok Voice hand-off the voice model already spoke: its text stays out of the channel unless
     # mirrored, attachments still go (``_process_message_background``'s rule).
     voice_only = event.voice_reply_consumed and not event.voice_text_mirror
-    results = []
     async with prefetched_delivery_scopes(adapter, event):  # its scope binds read no file on the loop
         extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
-        metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
+        metadata = _mark_notify_metadata(run_metadata(_thread_metadata_for_event(event), getattr(event, "_hermes_run", None)))
         if extracted.text_content and not voice_only:
             await adapter._send_final_text(event, session_key, extracted.text_content,
                                            metadata, ttl > 0, ttl, results.append)
@@ -621,6 +658,7 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             # The ledgered send releases the marker off the event it sends, and sends by the
             # delivery choice the turn handed back to ``event`` (a spoken hand-off stays voice-only).
             _move_marker(event, delivery_event)
+            copy_run_context(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
             _hand_back_delivery_choice(event, delivery_event)
             delivered = await deliver_response(adapter, delivery_event, session_key, response)

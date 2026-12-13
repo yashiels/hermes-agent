@@ -10,7 +10,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from gateway.session import SessionSource
 
@@ -76,6 +76,10 @@ class ProcessingOutcome(Enum):
 @dataclass
 class MessageEvent:
     """Incoming message from a platform — the normalized shape all adapters produce."""
+    if TYPE_CHECKING:
+        _hermes_run: dict[str, Any] = field(init=False, repr=False, compare=False)
+        _hermes_turn_outcome: str = field(init=False, repr=False, compare=False)
+
     text: str
     message_type: MessageType = MessageType.TEXT
     # Author, mirrored from ``source`` for per-message prompt builders; None for non-IM sources.

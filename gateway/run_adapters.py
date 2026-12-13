@@ -27,6 +27,7 @@ from gateway.config import (
 )
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
+from gateway.run_adapter_controls import GatewayAdapterControlsMixin, _GatewayControls
 from gateway.run_adapters_recovery import (
     GatewaySecondaryReconnectMixin,
     _SecondaryConnectBatch,
@@ -66,7 +67,7 @@ class _UnresolvedProfileHome:
 UNRESOLVED_PROFILE_HOME = _UnresolvedProfileHome()
 
 
-class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
+class GatewayAdapterLifecycleMixin(GatewayAdapterControlsMixin, GatewaySecondaryReconnectMixin):
     """Adapter lifecycle: connect/teardown, fatal recovery, reconnect watcher, multiplex profiles."""
 
     @staticmethod
@@ -1503,6 +1504,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             authorization_check or self._make_adapter_auth_check(adapter.platform)
         )
         adapter.set_platform_event_handler(platform_event_handler or self._primary_platform_event_handler())
+        set_controls = getattr(adapter, "set_gateway_controls", None)
+        if callable(set_controls):
+            set_controls(_GatewayControls(self))
         if adapter.platform is Platform.RELAY:
             from gateway.relay.obligation_replay import wire_relay_obligation_replay
             wire_relay_obligation_replay(self, adapter)
