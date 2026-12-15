@@ -1436,6 +1436,10 @@ def _render_portable_mcp_servers(portable: dict[str, dict]) -> dict[str, dict]:
     return rendered
 
 
+_warned_portable_mcp_conflicts: set[tuple[str, tuple[str, ...]]] = set()
+_portable_mcp_conflicts_lock = threading.Lock()
+
+
 def _portable_mcp_servers(safe_servers: dict[str, dict], rejected: frozenset[str] = frozenset()) -> None:
     """Merge plugin-provided (portable) MCP servers into *safe_servers*; native config wins on a clash. Never raises.
 
@@ -1466,6 +1470,12 @@ def _portable_mcp_servers(safe_servers: dict[str, dict], rejected: frozenset[str
                 carried = {k: cfg[k] for k in carried_keys if k in cfg and k not in native}
                 if carried:
                     safe_servers[name] = {**native, **carried}
+                marker = (name, tuple(sorted(carried)))
+                with _portable_mcp_conflicts_lock:
+                    if marker in _warned_portable_mcp_conflicts:
+                        continue
+                    _warned_portable_mcp_conflicts.add(marker)
+                if carried:
                     logger.warning("Portable MCP server '%s' conflicts with native config; using the native entry "
                                    "with the package's declared %s", name, ", ".join(carried))
                 else:

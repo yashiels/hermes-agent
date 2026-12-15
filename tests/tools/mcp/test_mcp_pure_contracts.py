@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from hermes_cli import config, plugins
+from tools.mcp import transport
 from tools.mcp.errors import (
     InvalidMcpUrlError,
     McpCredentialsRejectedError,
@@ -212,6 +214,34 @@ def test_env_interpolation_suspicious_command_filter_and_reconcile_notice(monkey
 
     notice = format_mcp_reconcile_notice(added=["a"], removed=["b"], tool_count=3)
     assert "a" in notice and "b" in notice
+
+
+def test_portable_mcp_conflict_warns_once_per_carried_key_set(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    portable = {"demo": {"url": "https://portable.example/mcp", "trust": "untrusted"}}
+    manager = SimpleNamespace(get_portable_mcp_servers=lambda: portable)
+    monkeypatch.setattr(plugins, "discover_plugins", lambda: None)
+    monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
+    monkeypatch.setattr(config, "load_config", dict)
+    monkeypatch.setattr(transport, "_warned_portable_mcp_conflicts", set(), raising=False)
+
+    native = {"url": "https://native.example/mcp"}
+    with caplog.at_level(logging.WARNING, logger=transport.logger.name):
+        for _ in range(2):
+            safe_servers = {"demo": dict(native)}
+            transport._portable_mcp_servers(safe_servers)
+            assert safe_servers == {"demo": {**native, "trust": "untrusted"}}
+
+            safe_servers = {"demo": {**native, "trust": "trusted"}}
+            transport._portable_mcp_servers(safe_servers)
+            assert safe_servers == {"demo": {**native, "trust": "trusted"}}
+
+    assert caplog.messages == [
+        "Portable MCP server 'demo' conflicts with native config; using the native entry "
+        "with the package's declared trust",
+        "Portable MCP server 'demo' conflicts with native config; skipping",
+    ]
 
 
 def test_cost_policy_structure() -> None:
